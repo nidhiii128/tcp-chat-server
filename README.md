@@ -31,7 +31,7 @@ The React frontend is served by nginx and connects to the gateway.
 ## Run locally (Docker)
 
 ```bash
-git clone https://github.com/<you>/tcp-chat-app.git
+git clone https://github.com/nidhiii128/tcp-chat-server.git
 cd tcp-chat-app
 
 docker compose up --build
