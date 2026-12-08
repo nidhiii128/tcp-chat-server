@@ -1,21 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 
-const WS_URL = import.meta.env.VITE_WS_URL || "ws://localhost:8765";
-
-// ── helpers ──────────────────────────────────────────────────────────────────
-
-function classify(text, myName) {
-  if (text.startsWith("***")) return "system";
-  if (text.startsWith(`[${myName}]`)) return "mine";
-  return "theirs";
-}
+// Default: the gateway on the same host that served this page, so the app also
+// works when opened from another machine. VITE_WS_URL overrides it at build time.
+const WS_URL = import.meta.env.VITE_WS_URL || `ws://${window.location.hostname}:8765`;
 
 // ── components ───────────────────────────────────────────────────────────────
 
 function Message({ text, kind }) {
-  // Strip the [Name] prefix for "mine" messages so it looks cleaner
-  const display = kind === "mine" ? text.replace(/^\[[^\]]+\]\s*/, "") : text;
-  return <div className={`msg ${kind}`}>{display}</div>;
+  return <div className={`msg ${kind}`}>{text}</div>;
 }
 
 function StatusDot({ status }) {
@@ -96,7 +88,7 @@ function ChatScreen({ myName, messages, status, onSend, onLeave }) {
           <p className="empty">No messages yet. Say something!</p>
         )}
         {messages.map(m => (
-          <Message key={m.id} text={m.text} kind={classify(m.text, myName)} />
+          <Message key={m.id} text={m.text} kind={m.kind} />
         ))}
         <div ref={bottomRef} />
       </div>
@@ -127,8 +119,10 @@ export default function App() {
   const [joinErr, setJoinErr] = useState("");
   const wsRef = useRef(null);
 
-  const addMsg = useCallback((text) => {
-    setMessages(prev => [...prev, { text, id: crypto.randomUUID() }]);
+  // kind is "mine", "theirs" or "system". It is decided by where the message
+  // came from, not by matching "[name]", because two users may pick the same name.
+  const addMsg = useCallback((text, kind) => {
+    setMessages(prev => [...prev, { text, kind, id: crypto.randomUUID() }]);
   }, []);
 
   function connect(name) {
@@ -148,13 +142,17 @@ export default function App() {
     ws.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data);
-        if (data.type === "chat") addMsg(data.text);
+        // The server never echoes your own messages back, so everything it
+        // sends is from someone else, or a "*** ... ***" system notice.
+        if (data.type === "chat") {
+          addMsg(data.text, data.text.startsWith("***") ? "system" : "theirs");
+        }
       } catch { /* ignore */ }
     };
 
     ws.onclose = () => {
       setStatus("disconnected");
-      addMsg("*** Disconnected from server ***");
+      addMsg("*** Disconnected from server ***", "system");
     };
 
     ws.onerror = () => {
@@ -168,7 +166,7 @@ export default function App() {
     if (wsRef.current?.readyState !== WebSocket.OPEN) return;
     wsRef.current.send(JSON.stringify({ type: "chat", text }));
     // Echo own message locally (server only broadcasts to others)
-    addMsg(`[${myName}] ${text}`);
+    addMsg(text, "mine");
   }
 
   function leave() {

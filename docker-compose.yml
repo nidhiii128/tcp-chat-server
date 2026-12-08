@@ -29,8 +29,9 @@ services:
     build:
       context: ./frontend
       args:
-        # Change this to your VPS IP or domain when deploying
-        VITE_WS_URL: "ws://localhost:8765"
+        # Empty = connect to port 8765 on whatever host served the page
+        # (works locally and on a VPS). Set a full URL to override.
+        VITE_WS_URL: ""
     restart: unless-stopped
     ports:
       - "3000:80"

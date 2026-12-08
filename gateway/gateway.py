@@ -37,6 +37,12 @@ CHAT_PORT = int(os.environ.get("CHAT_SERVER_PORT", "8080"))
 WS_PORT   = int(os.environ.get("WS_PORT", "8765"))
 
 
+def one_line(text):
+    """The C server frames messages by '\\n', so a newline inside a name or a
+    message would split it into two messages. Collapse any line breaks."""
+    return " ".join(str(text).split("\n")).replace("\r", " ").strip()
+
+
 async def handle(websocket):
     """Handle one browser WebSocket connection."""
     peer = websocket.remote_address[0]
@@ -54,13 +60,14 @@ async def handle(websocket):
     try:
         raw = await asyncio.wait_for(websocket.recv(), timeout=15)
         data = json.loads(raw)
-        name = str(data.get("name", "")).strip()[:30] or "Anonymous"
+        name = one_line(data.get("name", ""))[:30] or "Anonymous"
     except Exception as exc:
         log.warning(f"Bad handshake from {peer}: {exc}")
         writer.close()
+        await websocket.close(1008, "Expected a join message")
         return
 
-    # Send the name to the C server (it expects name as the first recv)
+    # Send the name to the C server (its first line is the display name)
     writer.write((name + "\n").encode())
     await writer.drain()
     log.info(f"'{name}' joined ({peer})")
@@ -71,34 +78,44 @@ async def handle(websocket):
             async for raw_msg in websocket:
                 try:
                     data = json.loads(raw_msg)
-                    if data.get("type") == "chat":
-                        text = str(data.get("text", "")).strip()[:900]
-                        if text:
-                            writer.write((text + "\n").encode())
-                            await writer.drain()
-                except (json.JSONDecodeError, KeyError):
-                    pass  # ignore malformed messages
-        except ConnectionClosed:
+                except json.JSONDecodeError:
+                    continue  # ignore malformed messages
+                if isinstance(data, dict) and data.get("type") == "chat":
+                    text = one_line(data.get("text", ""))[:900]
+                    if text:
+                        writer.write((text + "\n").encode())
+                        await writer.drain()
+        except (ConnectionClosed, OSError):
             pass
-        finally:
-            writer.close()
-            await writer.wait_closed()
 
     # ── TCP → Browser ──────────────────────────────────────────────────────────
     async def tcp_to_ws():
         try:
             while True:
-                line = await reader.readline()
+                line = await reader.readline()  # TCP is a byte stream: read whole lines
                 if not line:
-                    break
+                    break                       # C server closed the connection
                 text = line.decode(errors="replace").strip()
                 if text:
                     await websocket.send(json.dumps({"type": "chat", "text": text}))
-        except Exception:
+        except (ConnectionClosed, OSError, ValueError):
             pass
 
-    # Run both directions concurrently; either side finishing closes the bridge
-    await asyncio.gather(ws_to_tcp(), tcp_to_ws())
+    # Run both directions concurrently. When EITHER side ends (browser left, or
+    # the C server went away), cancel the other and close both connections, so
+    # neither side is left half-open.
+    tasks = {asyncio.create_task(ws_to_tcp()), asyncio.create_task(tcp_to_ws())}
+    _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except OSError:
+        pass
+    await websocket.close()  # no-op if the browser already closed
     log.info(f"'{name}' disconnected")
 
 
