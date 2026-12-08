@@ -14,6 +14,14 @@ lets browsers reach it over WebSockets, and a **React** frontend, all run with
 
 ---
 
+## Project demo
+
+<img width="1918" height="885" alt="TCP Chat screenshot 1" src="https://github.com/user-attachments/assets/6e7d2493-3754-4d4b-ba54-c0513ef456fa" />
+
+<img width="1917" height="889" alt="TCP Chat screenshot 2" src="https://github.com/user-attachments/assets/ffadae01-d404-4698-aa66-cb93ca57e3f1" />
+
+---
+
 ## System architecture
 
 ```mermaid
