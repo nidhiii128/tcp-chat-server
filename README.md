@@ -1,115 +1,209 @@
-# TCP Chat — Full Stack Real-time Chat App
+# TCP Chat — Full-Stack Real-Time Chat over Raw TCP Sockets
 
-A real-time chat application built from the networking layer up.
+A real-time group chat built from the networking layer up: a multi-threaded
+chat server in **C** on raw POSIX TCP sockets, a **Python** asyncio gateway that
+lets browsers reach it over WebSockets, and a **React** frontend, all run with
+**Docker Compose**.
 
-```
-Browser (React)
-     ↕  WebSocket
-Python Gateway        ← protocol bridge: WebSocket ↔ raw TCP
-     ↕  raw TCP
-C Chat Server         ← networking core: POSIX sockets + pthreads
-```
-
-The C server handles all chat logic over raw TCP. The Python gateway translates
-WebSocket frames from browsers into TCP streams the C server understands.
-The React frontend is served by nginx and connects to the gateway.
+| Layer       | Technology                              |
+|-------------|-----------------------------------------|
+| Core server | C, POSIX sockets, pthreads, Linux       |
+| Gateway     | Python 3.12, asyncio, `websockets`      |
+| Frontend    | React 18, Vite, served by nginx         |
+| Containers  | Docker, Docker Compose                  |
 
 ---
 
-## Stack
+## System architecture
 
-| Layer       | Technology                          |
-|-------------|-------------------------------------|
-| Core server | C, POSIX sockets, pthreads, Linux   |
-| Gateway     | Python 3.12, asyncio, websockets    |
-| Frontend    | React 18, Vite                      |
-| Serving     | nginx                               |
-| Containers  | Docker, Docker Compose              |
+```mermaid
+flowchart LR
+    subgraph Host["Your machine / VPS"]
+        direction LR
+        subgraph Net["Docker Compose network (private)"]
+            direction LR
+            FE["frontend<br/>nginx :80<br/>static React build"]
+            GW["gateway<br/>Python asyncio<br/>:8765"]
+            SV["server<br/>C, pthreads<br/>:8080 (internal only)"]
+        end
+    end
+
+    B1["Browser 1"] -->|"HTTP :3000<br/>(loads the app)"| FE
+    B1 <-->|"WebSocket :8765<br/>JSON messages"| GW
+    B2["Browser 2"] <-->|"WebSocket :8765"| GW
+    GW <-->|"one TCP connection per browser<br/>newline-framed text"| SV
+```
+
+The browser first downloads the React app from nginx (port 3000), then opens a
+WebSocket to the gateway (port 8765). For every browser, the gateway opens its
+own TCP connection to the C server. The C server is **not published** outside
+the Docker network; only the gateway can reach it, by the service name `server`.
+
+### Why a gateway?
+
+Browsers cannot open raw TCP sockets; they can only speak web protocols such as
+HTTP and WebSocket. The C server speaks plain TCP. The gateway translates:
+
+| Direction          | Browser side (WebSocket)               | Server side (TCP)        |
+|--------------------|----------------------------------------|--------------------------|
+| Join               | `{"type":"join","name":"alice"}`       | `alice\n`                |
+| Browser → server   | `{"type":"chat","text":"hi"}`          | `hi\n`                   |
+| Server → browser   | `{"type":"chat","text":"[alice] hi"}`  | `[alice] hi\n`           |
+
+The C server knows nothing about WebSockets; to it, every browser is just
+another TCP client.
+
+### Life of one message
+
+```mermaid
+sequenceDiagram
+    participant A as Alice's browser
+    participant G as Gateway
+    participant S as C server
+    participant B as Bob's browser
+
+    A->>G: WS {"type":"chat","text":"hi"}
+    Note over A: shows "hi" locally as "mine"
+    G->>S: TCP "hi\n" (Alice's connection)
+    Note over S: Alice's thread: read_line() → "hi"<br/>broadcast(): lock, send to all but Alice, unlock
+    S->>G: TCP "[alice] hi\n" (Bob's connection)
+    G->>B: WS {"type":"chat","text":"[alice] hi"}
+```
 
 ---
 
-## Run locally (Docker — recommended)
+## How the C server works
+
+```
+main thread                         one thread per client
+───────────                         ─────────────────────
+socket → bind → listen              read_line()  → display name
+loop:                               broadcast("*** name joined ***")
+  accept()  → new client fd         loop:
+  full? → "Server full." + close      read_line() → message
+  set SO_SNDTIMEO (2 s)               broadcast("[name] message")
+  lock → add to registry → unlock   on disconnect:
+  pthread_create + pthread_detach     broadcast("*** name left ***")
+                                      lock → remove from registry → unlock
+                                      close(fd), free
+```
+
+- **Shared state.** A fixed array of up to 64 `Client*` slots plus a count,
+  protected by a single `pthread_mutex_t`. Every add, remove and broadcast
+  holds the lock, so no thread can free a client while another is sending to it.
+- **Message framing.** TCP is a byte stream, not a message stream: one `recv()`
+  can return half a message or several at once. Messages are terminated by
+  `\n`; each client has its own input buffer, and `read_line()` hands out one
+  complete line at a time, keeping leftover bytes for the next call.
+- **Complete writes.** `send()` may write only part of a buffer; `send_all()`
+  loops until every byte is sent.
+- **Slow clients.** `broadcast()` sends while holding the lock (so two
+  messages never interleave on one socket). If a client stops reading, its
+  `send()` would block and stall everyone. Each client socket therefore has a
+  2-second send timeout; a client that cannot keep up is shut down and its own
+  thread cleans it up, while everyone else carries on.
+- **Disconnects.** `recv()` returning 0 means the peer closed. A client is
+  removed from the registry *before* its fd is closed, so a reused fd number
+  can never receive another client's messages. `SIGPIPE` is ignored (and sends
+  use `MSG_NOSIGNAL`) so writing to a closed socket returns an error instead of
+  killing the process.
+
+## How the gateway works
+
+One asyncio event loop (a single thread) serves every browser. Per browser it
+runs two coroutines side by side, `ws_to_tcp` and `tcp_to_ws`. When either one
+finishes (the browser left, or the C server went away), the other is cancelled
+and both connections are closed, so neither side is left half-open. Newlines
+inside names and messages are replaced with spaces, since a newline would
+otherwise split one message into two on the TCP side.
+
+---
+
+## Design decisions and trade-offs
+
+| Decision | Why | Trade-off |
+|----------|-----|-----------|
+| Thread per client (pthreads) | Simple, blocking code that is easy to follow | ~1 thread and stack per user; doesn't scale to thousands of connections (`epoll` would) |
+| One global mutex | Easy to reason about; no deadlock possible with one lock | All broadcasts are serialized |
+| Send while holding the lock, with a send timeout | Clients can't be freed mid-send; messages never interleave | A stuck client can delay a broadcast by up to 2 s before it's dropped |
+| Newline-delimited text protocol | Trivial to parse and debug (works with `nc`) | Messages can't contain newlines |
+| Separate gateway instead of WebSocket in C | Keeps the C server a pure TCP server; WebSocket handshake and framing handled by a mature library | One extra hop and one extra TCP connection per user |
+| asyncio in the gateway | The gateway mostly waits on I/O; one event loop handles many connections cheaply | CPU-heavy work would block the loop (there is none here) |
+
+## Limitations and next steps
+
+- Replace thread-per-client with an `epoll` event loop for many thousands of connections.
+- Give each client an outgoing queue so a slow reader never holds the lock.
+- No authentication; display names are not unique.
+- Plain `ws://`; use `wss://` (TLS) behind a reverse proxy in production.
+- No message history or rooms; messages exist only while they are being delivered.
+
+---
+
+## Run locally (Docker, recommended)
 
 ```bash
-git clone https://github.com/<you>/tcp-chat-app.git
-cd tcp-chat-app
-
+git clone https://github.com/nidhiii128/tcp-chat-server.git
+cd tcp-chat-server
 docker compose up --build
 ```
 
-Open http://localhost:3000 in multiple browser tabs and start chatting.
-
----
+Open http://localhost:3000 in two or more browser tabs and start chatting.
 
 ## Run locally (without Docker)
 
-**1. Build and start the C server**
+**1. C server**
 ```bash
 cd server
 make
 ./server 8080
 ```
 
-**2. Start the Python gateway** (in a new terminal)
+**2. Python gateway** (new terminal)
 ```bash
 cd gateway
 pip install -r requirements.txt
 CHAT_SERVER_HOST=localhost CHAT_SERVER_PORT=8080 python gateway.py
 ```
 
-**3. Start the React dev server** (in a new terminal)
+**3. React dev server** (new terminal)
 ```bash
 cd frontend
 npm install
-VITE_WS_URL=ws://localhost:8765 npm run dev
+npm run dev
 ```
 
-Open http://localhost:5173
+Open http://localhost:5173.
 
----
-
-## Deploy to a Linux VPS (DigitalOcean / Hetzner / any Ubuntu server)
-
-**1. SSH into your server and install Docker**
+**Talk to the C server directly.** Because the protocol is plain text, you can
+join from a terminal while the server runs (first line is your name):
 ```bash
-curl -fsSL https://get.docker.com | sh
+nc localhost 8080
 ```
 
-**2. Clone the repo**
+## Deploy to a Linux server
+
 ```bash
-git clone https://github.com/<you>/tcp-chat-app.git
-cd tcp-chat-app
-```
-
-**3. Edit docker-compose.yml — set your server's public IP**
-
-Change the `VITE_WS_URL` build arg:
-```yaml
-args:
-  VITE_WS_URL: "ws://YOUR_SERVER_IP:8765"
-```
-
-**4. Start**
-```bash
+curl -fsSL https://get.docker.com | sh        # install Docker
+git clone https://github.com/nidhiii128/tcp-chat-server.git
+cd tcp-chat-server
 docker compose up -d --build
 ```
 
-Your app will be live at `http://YOUR_SERVER_IP:3000`.
-
-Open ports 3000 (HTTP) and 8765 (WebSocket) in your firewall:
-```bash
-ufw allow 3000
-ufw allow 8765
-```
+The frontend connects to port 8765 on whatever host served the page, so no
+configuration change is needed. Open ports 3000 (HTTP) and 8765 (WebSocket)
+in the firewall, e.g. `ufw allow 3000 && ufw allow 8765`. The app is then at
+`http://YOUR_SERVER_IP:3000`. To point the frontend at a different gateway,
+set the `VITE_WS_URL` build arg in `docker-compose.yml`.
 
 ---
 
 ## Project structure
 
 ```
-tcp-chat-app/
+.
 ├── server/
-│   ├── server.c          TCP server — socket lifecycle, threading, broadcast
+│   ├── server.c          TCP server: socket lifecycle, framing, threads, broadcast
 │   ├── Makefile
 │   └── Dockerfile
 ├── gateway/
@@ -118,37 +212,14 @@ tcp-chat-app/
 │   └── Dockerfile
 ├── frontend/
 │   ├── src/
-│   │   ├── App.jsx       Join screen + chat UI
+│   │   ├── App.jsx       Join screen and chat UI
+│   │   ├── main.jsx
 │   │   └── index.css
+│   ├── index.html
 │   ├── nginx.conf
 │   ├── package.json
 │   ├── vite.config.js
 │   └── Dockerfile        Multi-stage: Vite build → nginx
 ├── docker-compose.yml
-└── .gitignore
+└── README.md
 ```
-
----
-
-## Git setup
-
-```bash
-cd tcp-chat-app
-git init
-git add .
-git commit -m "Initial commit: full-stack TCP chat (C + Python + React + Docker)"
-
-# Create repo on GitHub, then:
-git remote add origin https://github.com/<you>/tcp-chat-app.git
-git branch -M main
-git push -u origin main
-```
-
----
-
-## How to explain this in an interview
-
-- "The C server owns the networking layer — raw socket lifecycle, accept loop, thread-per-client, mutex-protected broadcast."
-- "Browsers can't speak raw TCP, so I wrote a Python asyncio gateway that translates WebSocket frames to TCP streams and back."
-- "The three services are containerized independently and orchestrated with Docker Compose — the server is not exposed externally, only the gateway is."
-- "Deployed to a Linux VPS by changing one env variable and running docker compose up."
